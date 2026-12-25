@@ -65,7 +65,17 @@ impl FavoritesHandlers {
     /// and the cost of loading it on every favorites request.
     const MAX_FAVORITES_PER_USER: usize = 2000;
 
+    fn check_station_id(station_id: &str) -> Result<()> {
+        if station_id.is_empty() || station_id.len() > 128 {
+            return Err(AppError::BadRequest(
+                "Favorite payload is invalid".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_favorite(favorite: &Favorite) -> Result<()> {
+        Self::check_station_id(&favorite.station_id)?;
         for raw_url in [
             favorite.url.as_deref(),
             favorite.url_resolved.as_deref(),
@@ -88,9 +98,7 @@ impl FavoritesHandlers {
                 ));
             }
         }
-        let invalid = favorite.station_id.is_empty()
-            || favorite.station_id.len() > 128
-            || favorite.name.chars().count() > 500
+        let invalid = favorite.name.chars().count() > 500
             || favorite.url.as_deref().is_some_and(|u| u.len() > 4096)
             || favorite
                 .url_resolved
@@ -129,12 +137,19 @@ impl FavoritesHandlers {
     ) -> Result<axum::Json<FavoritesResponse>> {
         debug!("Toggling favorite for station: {}", payload.station_id);
         let favorite = Favorite::from(payload);
-        Self::check_favorite(&favorite)?;
+        Self::check_station_id(&favorite.station_id)?;
         let repo = self.repo_for_headers(&headers).await?;
 
-        if !repo.is_favorite(&favorite.station_id).await
-            && repo.count().await >= Self::MAX_FAVORITES_PER_USER
-        {
+        if repo.is_favorite(&favorite.station_id).await {
+            let data = repo.toggle(favorite).await?;
+            return Ok(axum::Json(FavoritesResponse {
+                favorites: data.as_map().clone(),
+            }));
+        }
+
+        Self::check_favorite(&favorite)?;
+
+        if repo.count().await >= Self::MAX_FAVORITES_PER_USER {
             return Err(AppError::BadRequest("Too many favorites".to_string()));
         }
 
@@ -160,5 +175,56 @@ impl FavoritesHandlers {
         Ok(axum::Json(FavoritesResponse {
             favorites: data.as_map().clone(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn favorite(station_id: &str) -> Favorite {
+        Favorite {
+            station_id: station_id.to_string(),
+            name: "Station".to_string(),
+            url: Some("https://radio.example/stream".to_string()),
+            url_resolved: None,
+            favicon: None,
+            country: Some("Canada".to_string()),
+            countrycode: Some("CA".to_string()),
+            bitrate: Some(128),
+            genre: Some("Jazz".to_string()),
+            tags: Some("jazz,smooth".to_string()),
+        }
+    }
+
+    #[test]
+    fn check_station_id_bounds_are_enforced() {
+        assert!(FavoritesHandlers::check_station_id("abc-123").is_ok());
+        assert!(
+            FavoritesHandlers::check_station_id(&"x".repeat(128)).is_ok(),
+            "128-byte id must be accepted"
+        );
+        assert!(FavoritesHandlers::check_station_id("").is_err());
+        assert!(FavoritesHandlers::check_station_id(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn check_favorite_rejects_oversized_metadata() {
+        assert!(FavoritesHandlers::check_favorite(&favorite("station-id")).is_ok());
+
+        let mut long_name = favorite("station-id");
+        long_name.name = "n".repeat(501);
+        assert!(matches!(
+            FavoritesHandlers::check_favorite(&long_name),
+            Err(AppError::BadRequest(_))
+        ));
+
+        let mut long_tags = favorite("station-id");
+        long_tags.tags = Some("t".repeat(2001));
+        assert!(FavoritesHandlers::check_favorite(&long_tags).is_err());
+
+        let mut long_genre = favorite("station-id");
+        long_genre.genre = Some("g".repeat(501));
+        assert!(FavoritesHandlers::check_favorite(&long_genre).is_err());
     }
 }

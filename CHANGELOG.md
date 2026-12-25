@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.2](https://github.com/nevaran/radio_browser_plus/compare/v1.1.0...v1.4.2) (2026-12-25)
+
+### Maintenance
+
+* update dependencies and Alpine runtime packages
+
 ## [1.1.0](https://github.com/nevaran/radio_browser_plus/compare/v1.0.0...v1.1.0) (2026-11-20)
 
 

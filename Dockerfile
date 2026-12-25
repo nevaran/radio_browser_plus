@@ -30,7 +30,7 @@ COPY frontend ./frontend
 
 RUN cargo build --release --locked
 
-FROM alpine:3.24.4 AS runtime
+FROM alpine:3.25.1 AS runtime
 
 RUN apk upgrade --no-cache && apk add --no-cache ca-certificates
 RUN addgroup -S app && adduser -S -G app app

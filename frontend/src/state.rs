@@ -329,8 +329,7 @@ impl AppState {
     }
 
     async fn toggle_favorite_now(&self, station: Station) {
-        let genre = crate::utils::station_genre(&station);
-        let genre = (genre != "Unknown genre").then_some(genre);
+        let genre = crate::utils::favorite_genre(&station, None);
         let Some(payload) = crate::models::FavoritePayload::from_station(&station, genre) else {
             return;
         };
@@ -375,10 +374,7 @@ impl AppState {
                     return;
                 }
             };
-            let live_genre = crate::utils::station_genre(&live);
-            let genre = (live_genre != "Unknown genre")
-                .then_some(live_genre)
-                .or_else(|| station.genre.clone());
+            let genre = crate::utils::favorite_genre(&live, Some(&station));
             if genre.is_none() && live.countrycode.is_none() {
                 return;
             }

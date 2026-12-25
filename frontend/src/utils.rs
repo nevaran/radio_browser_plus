@@ -189,6 +189,22 @@ pub fn station_flag_url(station: &Station) -> Option<String> {
     station_flag_code(station).map(|code| format!("/flags/{code}.svg"))
 }
 
+/// Genre saved with a favorite. Unlike the display helper, never folds the
+/// tag list into the genre field: tags have their own larger size cap.
+pub fn favorite_genre(station: &Station, fallback: Option<&Station>) -> Option<String> {
+    [
+        station.genre.as_deref(),
+        fallback.and_then(|saved| saved.genre.as_deref()),
+        station.language.as_deref(),
+        fallback.and_then(|saved| saved.language.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !value.is_empty())
+    .map(str::to_string)
+}
+
 pub fn station_genre(station: &Station) -> String {
     if let Some(tags) = station
         .tags
@@ -435,6 +451,39 @@ mod tests {
     fn normalizes_views() {
         assert_eq!(normalize_view_name("Popular"), "popular");
         assert_eq!(normalize_view_name("nope"), "all");
+    }
+
+    #[test]
+    fn station_genre_prefers_tags() {
+        let with_tags = Station {
+            tags: Some("jazz".into()),
+            genre: Some("Jazz".into()),
+            language: Some("English".into()),
+            ..Station::default()
+        };
+        assert_eq!(station_genre(&with_tags), "jazz");
+        assert_eq!(favorite_genre(&with_tags, None).as_deref(), Some("Jazz"));
+    }
+
+    #[test]
+    fn favorite_genre_does_not_use_tags_and_falls_back() {
+        let long_tags = "tag,".repeat(200);
+        let station = Station {
+            tags: Some(long_tags),
+            language: Some("English".into()),
+            ..Station::default()
+        };
+        assert_eq!(favorite_genre(&station, None).as_deref(), Some("English"));
+
+        let saved = Station {
+            genre: Some("Jazz".into()),
+            ..Station::default()
+        };
+        assert_eq!(
+            favorite_genre(&Station::default(), Some(&saved)).as_deref(),
+            Some("Jazz")
+        );
+        assert_eq!(favorite_genre(&Station::default(), None), None);
     }
 
     #[test]

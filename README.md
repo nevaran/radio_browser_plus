@@ -35,7 +35,11 @@ Keyboard shortcuts: `/` focuses search, `Space` toggles playback, `M` toggles mu
 
 The published image is `nevaran/radio-browser-plus` and currently only targets `linux/amd64`.
 
-To publish a Docker image, change the version in `DOCKER_VERSION` and push that change to `main`. The **Publish Docker image** workflow builds the current source and pushes both the versioned tag and `latest`. This Docker image version is independent of the Rust crate versions in `Cargo.toml` and `frontend/Cargo.toml`; those files do not control the Docker tags.
+### Release Versioning
+
+Keep the release version synchronized in the root `Cargo.toml`, `frontend/Cargo.toml`, and `DOCKER_VERSION`. The Cargo manifests set the backend and frontend package versions; `DOCKER_VERSION` sets the published Docker tag. Add a matching release entry to `CHANGELOG.md`. After changing either Cargo manifest, regenerate and include `Cargo.lock` with `cargo check --workspace` rather than editing the lockfile by hand.
+
+Push the release changes to `main` to run the **Publish Docker image** workflow, which publishes the versioned tag and `latest`.
 
 Compose attaches the app to `proxy-frontend` and does not publish port 8000 on the host. Configure your reverse proxy on that network to forward to `radio-browser-plus:8000` and terminate HTTPS there. For direct local access, uncomment the port mapping in `docker-compose.yml`.
 

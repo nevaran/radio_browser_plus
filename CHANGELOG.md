@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.3](https://github.com/nevaran/radio_browser_plus/compare/v1.4.2...v1.4.3) (2026-12-26)
+
+### Security
+
+* run authentication password hashing and verification on Tokio's blocking pool
+
 ## [1.4.2](https://github.com/nevaran/radio_browser_plus/compare/v1.1.0...v1.4.2) (2026-12-25)
 
 ### Maintenance

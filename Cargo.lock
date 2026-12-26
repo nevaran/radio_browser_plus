@@ -1715,7 +1715,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radio-browser-plus-frontend"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "console_error_panic_hook",
  "gloo-net 0.8.0",
@@ -1732,7 +1732,7 @@ dependencies = [
 
 [[package]]
 name = "radio_browser_plus"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "axum",
  "bcrypt",

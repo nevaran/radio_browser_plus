@@ -325,7 +325,7 @@ async fn login(
     headers: HeaderMap,
     payload: Json<LoginRequest>,
 ) -> Response {
-    a.login_response(headers, payload)
+    run_auth_blocking(move || a.login_response(headers, payload)).await
 }
 
 async fn logout(State(a): State<Arc<AuthService>>, headers: HeaderMap) -> Response {
@@ -341,7 +341,7 @@ async fn create_user(
     headers: HeaderMap,
     payload: Json<CreateUserRequest>,
 ) -> Response {
-    a.create_user_response(headers, payload)
+    run_auth_blocking(move || a.create_user_response(headers, payload)).await
 }
 
 async fn change_password(
@@ -349,7 +349,21 @@ async fn change_password(
     headers: HeaderMap,
     payload: Json<ChangePasswordRequest>,
 ) -> Response {
-    a.change_password_response(headers, payload)
+    run_auth_blocking(move || a.change_password_response(headers, payload)).await
+}
+
+async fn run_auth_blocking(operation: impl FnOnce() -> Response + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(operation).await {
+        Ok(response) => response,
+        Err(err) => {
+            error!(error = %err, "Authentication request worker failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Authentication request failed" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn admin_stats(State(a): State<Arc<AuthService>>, headers: HeaderMap) -> Response {
@@ -489,7 +503,9 @@ async fn require_auth(
 mod tests {
     use super::{
         is_public_api_path, parse_admin_stats_flag, parse_guest_flag, parse_log_retention_days,
+        run_auth_blocking,
     };
+    use axum::{http::StatusCode, response::IntoResponse};
 
     #[test]
     fn guest_flag_defaults_to_off() {
@@ -545,5 +561,17 @@ mod tests {
         ] {
             assert!(!is_public_api_path(path), "{path} must require auth");
         }
+    }
+
+    #[tokio::test]
+    async fn auth_blocking_runs_operation_off_the_async_worker() {
+        let async_thread = std::thread::current().id();
+        let response = run_auth_blocking(move || {
+            assert_ne!(std::thread::current().id(), async_thread);
+            StatusCode::NO_CONTENT.into_response()
+        })
+        .await;
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 }

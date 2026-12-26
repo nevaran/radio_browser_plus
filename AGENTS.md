@@ -64,7 +64,7 @@
   * `std::sync::{Mutex, RwLock}` (AuthService, presence tracker): guards are taken, used, and dropped before any await — collect what you need first;
   * `tokio::sync::RwLock` (favorites cache): same rule, no guard returned from a function.
 * Prefer `.await`, `tokio::spawn`, channels; concurrent upstream fetches use `futures_util::future::join_all` (see the genre fan-out).
-* Blocking work: `AuthService` is deliberately synchronous (std locks + `std::fs` + bcrypt) and called from async handlers — its blocking sections are short. New work that is heavy (long scans, bulk hashing, large file IO) belongs in `spawn_blocking` or a dedicated thread; grow new heavyweight work the async-safe way, and use `tokio::fs` for new file IO outside the auth service.
+* Blocking work: `AuthService` is deliberately synchronous (std locks + `std::fs` + bcrypt). Async handlers that perform password hashing or verification must dispatch that operation through `tokio::task::spawn_blocking`. New work that is heavy (long scans, bulk hashing, large file IO) belongs in `spawn_blocking` or a dedicated thread; grow new heavyweight work the async-safe way, and use `tokio::fs` for new file IO outside the auth service.
 * Do not use `std::thread::sleep()` in async code. The backend uses the `TimeoutLayer`; the frontend uses gloo timers.
 
 ## Leptos Frontend

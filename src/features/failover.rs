@@ -163,6 +163,7 @@ mod tests {
             country: None,
             countrycode: None,
             bitrate: None,
+            votes: None,
             genre: None,
             tags: None,
         };

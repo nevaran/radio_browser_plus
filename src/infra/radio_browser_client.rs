@@ -15,6 +15,30 @@ const MAX_PROXY_REDIRECTS: usize = 10;
 /// Some station servers reject requests without one.
 const STREAM_USER_AGENT: &str = "RadioBrowserPlus/1.0";
 
+/// Upstream station ordering. `Name` is the upstream default (no query
+/// segment); the descending variants mirror `order=…&reverse=true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StationOrder {
+    #[default]
+    Name,
+    VotesDesc,
+    ClickcountDesc,
+    ClicktrendDesc,
+    BitrateDesc,
+}
+
+impl StationOrder {
+    fn query_segment(self) -> &'static str {
+        match self {
+            StationOrder::Name => "",
+            StationOrder::VotesDesc => "&order=votes&reverse=true",
+            StationOrder::ClickcountDesc => "&order=clickcount&reverse=true",
+            StationOrder::ClicktrendDesc => "&order=clicktrend&reverse=true",
+            StationOrder::BitrateDesc => "&order=bitrate&reverse=true",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RadioBrowserClient {
     client: Client,
@@ -55,27 +79,47 @@ impl RadioBrowserClient {
     }
 
     /// Fetch all stations
-    pub async fn get_all_stations(&self, limit: u32) -> Result<Vec<Station>> {
-        self.fetch_station_list("/stations", "", limit).await
+    pub async fn get_all_stations(&self, limit: u32, order: StationOrder) -> Result<Vec<Station>> {
+        self.fetch_station_list("/stations", order.query_segment(), limit)
+            .await
     }
 
     /// Fetch popular stations sorted by click count
     pub async fn get_popular_stations(&self, limit: u32) -> Result<Vec<Station>> {
-        self.fetch_station_list("/stations", "&order=clickcount&reverse=true", limit)
-            .await
+        self.fetch_station_list(
+            "/stations",
+            StationOrder::ClickcountDesc.query_segment(),
+            limit,
+        )
+        .await
     }
 
     /// Search stations by name
-    pub async fn search_stations(&self, query: &str, limit: u32) -> Result<Vec<Station>> {
-        let extra = format!("&name={}", urlencoding::encode(query));
+    pub async fn search_stations(
+        &self,
+        query: &str,
+        limit: u32,
+        order: StationOrder,
+    ) -> Result<Vec<Station>> {
+        let extra = format!(
+            "&name={}{}",
+            urlencoding::encode(query),
+            order.query_segment()
+        );
         self.fetch_station_list("/stations/search", &extra, limit)
             .await
     }
 
     /// Get stations by country
-    pub async fn get_stations_by_country(&self, country: &str, limit: u32) -> Result<Vec<Station>> {
+    pub async fn get_stations_by_country(
+        &self,
+        country: &str,
+        limit: u32,
+        order: StationOrder,
+    ) -> Result<Vec<Station>> {
         let path = format!("/stations/bycountry/{}", urlencoding::encode(country));
-        self.fetch_station_list(&path, "", limit).await
+        self.fetch_station_list(&path, order.query_segment(), limit)
+            .await
     }
 
     /// Get stations by language
@@ -83,15 +127,23 @@ impl RadioBrowserClient {
         &self,
         language: &str,
         limit: u32,
+        order: StationOrder,
     ) -> Result<Vec<Station>> {
         let path = format!("/stations/bylanguage/{}", urlencoding::encode(language));
-        self.fetch_station_list(&path, "", limit).await
+        self.fetch_station_list(&path, order.query_segment(), limit)
+            .await
     }
 
     /// Get stations by tag/genre
-    pub async fn get_stations_by_tag(&self, tag: &str, limit: u32) -> Result<Vec<Station>> {
+    pub async fn get_stations_by_tag(
+        &self,
+        tag: &str,
+        limit: u32,
+        order: StationOrder,
+    ) -> Result<Vec<Station>> {
         let path = format!("/stations/bytag/{}", urlencoding::encode(tag));
-        self.fetch_station_list(&path, "", limit).await
+        self.fetch_station_list(&path, order.query_segment(), limit)
+            .await
     }
 
     /// Get stations for a curated genre: fan out over its raw tags
@@ -102,7 +154,9 @@ impl RadioBrowserClient {
             return self.get_variety_stations(limit).await;
         }
         let Some(canonical) = crate::genres::find_genre(genre) else {
-            return self.get_stations_by_tag(genre, limit).await;
+            return self
+                .get_stations_by_tag(genre, limit, StationOrder::Name)
+                .await;
         };
 
         debug!("Fetching stations for curated genre: {}", canonical.name);
@@ -113,7 +167,7 @@ impl RadioBrowserClient {
             canonical
                 .tags
                 .iter()
-                .map(|tag| self.get_stations_by_tag(tag, per_tag)),
+                .map(|tag| self.get_stations_by_tag(tag, per_tag, StationOrder::Name)),
         )
         .await;
 
@@ -144,7 +198,9 @@ impl RadioBrowserClient {
         // Uncapped scan factor like the requested limit itself; the response
         // body cap bounds worst-case memory either way.
         let scan_limit = limit.saturating_mul(5).max(limit);
-        let stations = self.get_all_stations(scan_limit).await?;
+        let stations = self
+            .get_all_stations(scan_limit, StationOrder::Name)
+            .await?;
         Ok(stations
             .into_iter()
             .filter(|station| !crate::genres::has_canonical_tag(&station.tags))
@@ -552,6 +608,7 @@ mod tests {
             language: None,
             lastcheckok: None,
             bitrate: None,
+            votes: None,
             clickcount: Some(clickcount),
             state: None,
             has_https: None,

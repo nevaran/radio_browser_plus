@@ -96,6 +96,8 @@ pub struct Station {
     pub lastcheckok: Option<bool>,
     #[serde(default)]
     pub bitrate: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_optional_u32")]
+    pub votes: Option<u32>,
     #[serde(default)]
     pub clickcount: Option<u32>,
     #[serde(default)]
@@ -120,6 +122,8 @@ pub struct Favorite {
     #[serde(default)]
     pub countrycode: Option<String>,
     pub bitrate: Option<u32>,
+    #[serde(default)]
+    pub votes: Option<u32>,
     pub genre: Option<String>,
     pub tags: Option<String>,
 }
@@ -199,6 +203,8 @@ pub struct ToggleFavoriteRequest {
     pub countrycode: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_u32")]
     pub bitrate: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_optional_u32")]
+    pub votes: Option<u32>,
     pub genre: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_string_or_array")]
     pub tags: Option<String>,
@@ -218,6 +224,8 @@ pub struct UpdateFavoriteRequest {
     pub countrycode: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_u32")]
     pub bitrate: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_optional_u32")]
+    pub votes: Option<u32>,
     pub genre: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_string_or_array")]
     pub tags: Option<String>,
@@ -237,6 +245,7 @@ macro_rules! impl_favorite_from_request {
                     country: payload.country,
                     countrycode: payload.countrycode,
                     bitrate: payload.bitrate,
+                    votes: payload.votes,
                     genre: payload.genre,
                     tags: payload.tags,
                 }

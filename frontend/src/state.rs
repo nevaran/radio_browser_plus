@@ -538,9 +538,27 @@ impl AppState {
     }
 
     /// Change the display sort mode and remember it across sessions.
+    /// Crossing into or out of Featured refetches API-backed views: that
+    /// mode fetches `order=votes` upstream, so the fetched set itself
+    /// differs, not just its display order. Favorites sorts locally from
+    /// stored votes, and curated-genre lists keep one merged set that the
+    /// client sorts, so neither refetches.
     pub fn set_sort(&self, mode: SortMode) {
+        let old = self.sort.get_untracked();
         self.sort.set(mode);
         let _ = LocalStorage::set(SORT_KEY, mode.key());
+        if (old == SortMode::Featured) == (mode == SortMode::Featured) {
+            return;
+        }
+        let view = self.view.get_untracked();
+        let api_backed = match view.as_str() {
+            "all" | "popular" | "search" => true,
+            "countries" | "languages" | "tags" => self.filter.get_untracked().is_some(),
+            _ => false,
+        };
+        if api_backed {
+            self.load_view();
+        }
     }
 
     /// Fetched stations filtered by the local search and sorted for display.
@@ -967,6 +985,7 @@ impl AppState {
         let view = self.view.get_untracked();
         let filter = self.filter.get_untracked();
         let query = self.search_query.get_untracked();
+        let featured = self.sort.get_untracked() == SortMode::Featured;
 
         if view == "search" {
             self.view.set("popular".to_string());
@@ -977,17 +996,19 @@ impl AppState {
 
         if let Some(filter_value) = filter {
             let result = match view.as_str() {
-                "countries" => api::fetch_stations_by_country(&filter_value).await,
-                "languages" => api::fetch_stations_by_language(&filter_value).await,
+                "countries" => api::fetch_stations_by_country(&filter_value, featured).await,
+                "languages" => api::fetch_stations_by_language(&filter_value, featured).await,
                 // Raw tag deep links keep working; the Genres UI itself uses
                 // curated buckets (canonical names + Variety).
-                "tags" => api::fetch_stations_by_tag(&filter_value).await,
+                "tags" => api::fetch_stations_by_tag(&filter_value, featured).await,
+                // The curated genre merge has no upstream order; Featured
+                // sorts the merged set by votes on display instead.
                 "genres" => api::fetch_stations_by_genre(&filter_value).await,
                 _ => Ok(Vec::new()),
             };
             match result {
                 Ok(mut stations) => {
-                    if view == "genres" {
+                    if view == "genres" && !featured {
                         sort_by_name_asc(&mut stations, station_sort_key);
                     }
                     if self.current_gen(r#gen) && self.filter.get_untracked().is_some() {
@@ -1013,22 +1034,35 @@ impl AppState {
                 // than filtering the fetched (capped) list locally, so a
                 // match outside the fetched page still shows up.
                 RemoteSearch::Empty => {
-                    self.show_station_list(
-                        r#gen,
-                        Some("all"),
-                        "All stations",
-                        true,
-                        api::fetch_all_stations(),
-                    )
-                    .await
+                    // Featured keeps the upstream votes order; other modes
+                    // keep the historical name pre-sort as their tie-break.
+                    if featured {
+                        self.show_station_list(
+                            r#gen,
+                            Some("all"),
+                            "All stations",
+                            false,
+                            api::fetch_stations_by_votes(),
+                        )
+                        .await
+                    } else {
+                        self.show_station_list(
+                            r#gen,
+                            Some("all"),
+                            "All stations",
+                            true,
+                            api::fetch_all_stations(),
+                        )
+                        .await
+                    }
                 }
                 RemoteSearch::Name(name) => {
                     self.show_station_list(
                         r#gen,
                         Some("all"),
                         "All stations",
-                        true,
-                        api::fetch_stations_by_name(&name),
+                        !featured,
+                        api::fetch_stations_by_name(&name, featured),
                     )
                     .await
                 }
@@ -1045,8 +1079,8 @@ impl AppState {
                         r#gen,
                         Some("all"),
                         "All stations",
-                        true,
-                        api::fetch_stations_by_tags(&tags),
+                        !featured,
+                        api::fetch_stations_by_tags(&tags, featured),
                     )
                     .await
                 }
@@ -1090,8 +1124,21 @@ impl AppState {
                 }
             }
             _ => {
-                self.show_station_list(r#gen, None, "Popular", false, api::fetch_popular())
+                // Featured on Popular is the votes order too; the click-ordered
+                // popular fetch remains the set the other modes sort.
+                if featured {
+                    self.show_station_list(
+                        r#gen,
+                        None,
+                        "Popular",
+                        false,
+                        api::fetch_stations_by_votes(),
+                    )
                     .await
+                } else {
+                    self.show_station_list(r#gen, None, "Popular", false, api::fetch_popular())
+                        .await
+                }
             }
         }
     }

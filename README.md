@@ -33,7 +33,7 @@ Keyboard shortcuts: `/` focuses search, `Space` toggles playback, `M` toggles mu
    docker compose up -d
    ```
 
-The published image is `nevaran/radio-browser-plus` and currently only targets `linux/amd64`.
+The published image is [`nevaran/radio-browser-plus`](https://hub.docker.com/r/nevaran/radio-browser-plus) and currently only targets `linux/amd64`.
 
 ### Release Versioning
 

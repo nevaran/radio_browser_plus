@@ -1,7 +1,7 @@
 // Stations feature handlers
 use crate::domain::Station;
 use crate::error::Result;
-use crate::infra::RadioBrowserClient;
+use crate::infra::{RadioBrowserClient, StationOrder};
 use axum::{extract::Query, Json};
 use serde::Deserialize;
 use tracing::debug;
@@ -15,6 +15,38 @@ pub struct StationsHandlers {
 /// Max length for free-text filters and ids.
 const MAX_FILTER_LEN: usize = 200;
 const MAX_STATION_ID_LEN: usize = 128;
+
+/// Map the upstream `order`/`reverse` pair onto the supported orderings.
+/// Anything outside the allowlist is rejected rather than forwarded: the
+/// values end up in the upstream URL, and only `name` ascending plus the
+/// descending popularity/bitrate orders are meaningful to callers.
+fn parse_station_order(order: Option<&str>, reverse: Option<&str>) -> Result<StationOrder> {
+    let reverse = match reverse.map(str::trim) {
+        None | Some("") => false,
+        Some(value) if value.eq_ignore_ascii_case("false") => false,
+        Some(value) if value.eq_ignore_ascii_case("true") => true,
+        Some(_) => {
+            return Err(crate::error::AppError::BadRequest(
+                "Invalid sort order".to_string(),
+            ));
+        }
+    };
+    let order = order.map(|value| value.trim().to_ascii_lowercase());
+    let order = order.as_deref().filter(|value| !value.is_empty());
+    let parsed = match (order, reverse) {
+        (None, false) | (Some("name"), false) => StationOrder::Name,
+        (Some("votes"), true) => StationOrder::VotesDesc,
+        (Some("clickcount"), true) => StationOrder::ClickcountDesc,
+        (Some("clicktrend"), true) => StationOrder::ClicktrendDesc,
+        (Some("bitrate"), true) => StationOrder::BitrateDesc,
+        _ => {
+            return Err(crate::error::AppError::BadRequest(
+                "Invalid sort order".to_string(),
+            ));
+        }
+    };
+    Ok(parsed)
+}
 
 fn check_filter_len(value: &str, what: &str) -> Result<()> {
     if value.chars().count() > MAX_FILTER_LEN {
@@ -88,9 +120,13 @@ impl StationsHandlers {
     /// GET /api/search - Search stations
     pub async fn search(&self, Query(params): Query<SearchParams>) -> Result<Json<Vec<Station>>> {
         check_filter_len(&params.q, "Search query")?;
+        let order = parse_station_order(params.order.as_deref(), params.reverse.as_deref())?;
         debug!("Searching stations with query: {}", params.q);
         let limit = self.resolve_limit(params.limit);
-        let stations = self.client.search_stations(&params.q, limit).await?;
+        let stations = self
+            .client
+            .search_stations(&params.q, limit, order)
+            .await?;
         Ok(Json(stations))
     }
 
@@ -112,9 +148,12 @@ impl StationsHandlers {
         params: Query<StationsQueryParams>,
     ) -> Result<Json<Vec<Station>>> {
         let limit = self.resolve_limit(params.limit);
+        let order = parse_station_order(params.order.as_deref(), params.reverse.as_deref())?;
 
         // Curated genre buckets (including Variety) take precedence over raw
-        // tag queries when both are given.
+        // tag queries when both are given. The genre fan-out merges per-tag
+        // lists round-robin, so `order` has no effect there; callers sort
+        // the merged set themselves.
         if let Some(genre) = &params.genre {
             check_filter_len(genre, "Genre filter")?;
             debug!("Getting stations by curated genre: {}", genre);
@@ -130,7 +169,7 @@ impl StationsHandlers {
             debug!("Getting stations by country: {}", country);
             return self
                 .client
-                .get_stations_by_country(country, limit)
+                .get_stations_by_country(country, limit, order)
                 .await
                 .map(Json);
         }
@@ -140,7 +179,7 @@ impl StationsHandlers {
             debug!("Getting stations by language: {}", language);
             return self
                 .client
-                .get_stations_by_language(language, limit)
+                .get_stations_by_language(language, limit, order)
                 .await
                 .map(Json);
         }
@@ -148,11 +187,15 @@ impl StationsHandlers {
         if let Some(tag) = &params.tag {
             check_filter_len(tag, "Tag filter")?;
             debug!("Getting stations by tag: {}", tag);
-            return self.client.get_stations_by_tag(tag, limit).await.map(Json);
+            return self
+                .client
+                .get_stations_by_tag(tag, limit, order)
+                .await
+                .map(Json);
         }
 
         debug!("Listing all stations");
-        self.client.get_all_stations(limit).await.map(Json)
+        self.client.get_all_stations(limit, order).await.map(Json)
     }
 }
 
@@ -162,6 +205,8 @@ pub struct StationsQueryParams {
     pub language: Option<String>,
     pub tag: Option<String>,
     pub genre: Option<String>,
+    pub order: Option<String>,
+    pub reverse: Option<String>,
     pub limit: Option<u32>,
 }
 
@@ -173,6 +218,8 @@ pub struct PaginationParams {
 #[derive(Deserialize)]
 pub struct SearchParams {
     pub q: String,
+    pub order: Option<String>,
+    pub reverse: Option<String>,
     pub limit: Option<u32>,
 }
 
@@ -207,6 +254,52 @@ mod tests {
         assert_eq!(parse_station_limit(Some(" 25 ")), 25);
         assert_eq!(parse_station_limit(Some("9999")), 9999);
         assert_eq!(parse_station_limit(Some("abc")), 1000);
+    }
+
+    #[test]
+    fn station_order_parses_allowlisted_values() {
+        assert_eq!(parse_station_order(None, None).unwrap(), StationOrder::Name);
+        assert_eq!(
+            parse_station_order(Some("name"), Some("false")).unwrap(),
+            StationOrder::Name
+        );
+        assert_eq!(
+            parse_station_order(Some("votes"), Some("true")).unwrap(),
+            StationOrder::VotesDesc
+        );
+        assert_eq!(
+            parse_station_order(Some("VOTES"), Some("TRUE")).unwrap(),
+            StationOrder::VotesDesc
+        );
+        assert_eq!(
+            parse_station_order(Some("clickcount"), Some("true")).unwrap(),
+            StationOrder::ClickcountDesc
+        );
+        assert_eq!(
+            parse_station_order(Some("clicktrend"), Some("true")).unwrap(),
+            StationOrder::ClicktrendDesc
+        );
+        assert_eq!(
+            parse_station_order(Some("bitrate"), Some("true")).unwrap(),
+            StationOrder::BitrateDesc
+        );
+    }
+
+    #[test]
+    fn station_order_rejects_unlisted_values() {
+        for (order, reverse) in [
+            (Some("votes"), None),
+            (Some("name"), Some("true")),
+            (Some("bogus"), Some("true")),
+            (Some("votes&limit=1"), Some("true")),
+            (None, Some("true")),
+            (Some("votes"), Some("maybe")),
+        ] {
+            assert!(
+                parse_station_order(order, reverse).is_err(),
+                "{order:?}/{reverse:?} must be rejected"
+            );
+        }
     }
 
     #[test]

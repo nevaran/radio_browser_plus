@@ -93,39 +93,88 @@ pub async fn fetch_popular() -> Result<Vec<Station>, String> {
     get_json("/api/popular").await
 }
 
+/// Upstream ordering for the Featured sort mode (most-voted first). Only
+/// sent when requested: the fetched set differs, so Featured needs its own
+/// fetch rather than a client-side re-sort of the default page.
+const FEATURED_ORDER: &str = "&order=votes&reverse=true";
+
+/// Fetch a station list for the Featured sort mode, falling back to the
+/// plain (unordered) variant when the votes-ordered fetch fails. Featured is
+/// only a sort mode — the plain set is still votes-sorted for display — so
+/// an upstream hiccup on the ordering must not fail the whole view. Auth
+/// failures always propagate so the UI locks instead of showing fallback rows.
+async fn get_stations_featured_fallback(
+    plain_path: &str,
+    featured_path: &str,
+    featured: bool,
+) -> Result<Vec<Station>, String> {
+    if !featured {
+        return get_json(plain_path).await;
+    }
+    match get_json(featured_path).await {
+        Ok(stations) => Ok(stations),
+        Err(e) if e == "unauthorized" => Err(e),
+        Err(_) => get_json(plain_path).await,
+    }
+}
+
 /// Catalog-wide name search (used by All stations, where the search box must
 /// reach stations beyond the fetched list).
-pub async fn fetch_stations_by_name(name: &str) -> Result<Vec<Station>, String> {
-    get_json(&format!("/api/search?q={}", encode(name))).await
+pub async fn fetch_stations_by_name(name: &str, featured: bool) -> Result<Vec<Station>, String> {
+    let plain = format!("/api/search?q={}", encode(name));
+    let featured_path = format!("{plain}{FEATURED_ORDER}");
+    get_stations_featured_fallback(&plain, &featured_path, featured).await
 }
 
-pub async fn fetch_stations_by_country(country: &str) -> Result<Vec<Station>, String> {
-    get_json(&format!("/api/stations?country={}", encode(country))).await
-}
-
-pub async fn fetch_stations_by_language(language: &str) -> Result<Vec<Station>, String> {
-    get_json(&format!("/api/stations?language={}", encode(language))).await
-}
-
-pub async fn fetch_stations_by_tag(tag: &str) -> Result<Vec<Station>, String> {
-    get_json(&format!(
-        "/api/stations?tag={}",
-        encode(&tag.to_lowercase())
-    ))
+/// Stations ordered by votes descending (the Featured fetch for All stations
+/// and Popular, where the backend's click-ordered popular list does not fit).
+pub async fn fetch_stations_by_votes() -> Result<Vec<Station>, String> {
+    get_stations_featured_fallback(
+        "/api/stations",
+        "/api/stations?order=votes&reverse=true",
+        true,
+    )
     .await
+}
+
+pub async fn fetch_stations_by_country(
+    country: &str,
+    featured: bool,
+) -> Result<Vec<Station>, String> {
+    let plain = format!("/api/stations?country={}", encode(country));
+    let featured_path = format!("{plain}{FEATURED_ORDER}");
+    get_stations_featured_fallback(&plain, &featured_path, featured).await
+}
+
+pub async fn fetch_stations_by_language(
+    language: &str,
+    featured: bool,
+) -> Result<Vec<Station>, String> {
+    let plain = format!("/api/stations?language={}", encode(language));
+    let featured_path = format!("{plain}{FEATURED_ORDER}");
+    get_stations_featured_fallback(&plain, &featured_path, featured).await
+}
+
+pub async fn fetch_stations_by_tag(tag: &str, featured: bool) -> Result<Vec<Station>, String> {
+    let plain = format!("/api/stations?tag={}", encode(&tag.to_lowercase()));
+    let featured_path = format!("{plain}{FEATURED_ORDER}");
+    get_stations_featured_fallback(&plain, &featured_path, featured).await
 }
 
 /// Stations matching any of `tags` (the `tag:` search syntax is any-of),
 /// fetched per tag and deduped by station id. A failed tag fetch only fails
 /// the whole search when no tag succeeded; auth rejections always propagate
 /// so the UI locks instead of showing partial results.
-pub async fn fetch_stations_by_tags(tags: &[String]) -> Result<Vec<Station>, String> {
+pub async fn fetch_stations_by_tags(
+    tags: &[String],
+    featured: bool,
+) -> Result<Vec<Station>, String> {
     let mut merged = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut first_error: Option<String> = None;
     let mut succeeded = false;
     for tag in tags {
-        match fetch_stations_by_tag(tag).await {
+        match fetch_stations_by_tag(tag, featured).await {
             Ok(stations) => {
                 succeeded = true;
                 for station in stations {

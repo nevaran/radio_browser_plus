@@ -192,6 +192,7 @@ mod tests {
             country: Some("Canada".to_string()),
             countrycode: Some("CA".to_string()),
             bitrate: Some(128),
+            votes: Some(42),
             genre: Some("Jazz".to_string()),
             tags: Some("jazz,smooth".to_string()),
         }

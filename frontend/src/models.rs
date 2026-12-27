@@ -88,6 +88,8 @@ pub struct Station {
     #[serde(default, deserialize_with = "opt_stringy_u32")]
     pub bitrate: Option<u32>,
     #[serde(default, deserialize_with = "opt_stringy_u32")]
+    pub votes: Option<u32>,
+    #[serde(default, deserialize_with = "opt_stringy_u32")]
     pub clickcount: Option<u32>,
     #[serde(default)]
     pub state: Option<String>,
@@ -117,6 +119,8 @@ pub struct Favorite {
     pub countrycode: Option<String>,
     #[serde(default, deserialize_with = "opt_stringy_u32")]
     pub bitrate: Option<u32>,
+    #[serde(default, deserialize_with = "opt_stringy_u32")]
+    pub votes: Option<u32>,
     #[serde(default)]
     pub genre: Option<String>,
     #[serde(default, deserialize_with = "opt_string_or_array")]
@@ -209,6 +213,7 @@ pub struct FavoritePayload {
     pub country: Option<String>,
     pub countrycode: Option<String>,
     pub bitrate: Option<u32>,
+    pub votes: Option<u32>,
     pub genre: Option<String>,
     pub tags: Option<String>,
 }
@@ -254,6 +259,9 @@ impl FavoritePayload {
             bitrate: station
                 .bitrate
                 .or_else(|| fallback.and_then(|saved| saved.bitrate)),
+            votes: station
+                .votes
+                .or_else(|| fallback.and_then(|saved| saved.votes)),
             genre,
             tags: station
                 .tags
@@ -311,6 +319,7 @@ pub fn favorite_to_station(id: &str, fav: &Favorite) -> Station {
         country: fav.country.clone(),
         countrycode: fav.countrycode.clone(),
         bitrate: fav.bitrate,
+        votes: fav.votes,
         genre: fav.genre.clone(),
         tags: fav.tags.clone(),
         url: fav.url.clone(),

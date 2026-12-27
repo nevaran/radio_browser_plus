@@ -47,8 +47,10 @@ pub fn format_bitrate(bitrate: Option<u32>) -> String {
 /// Display order applied on top of whatever the API returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortMode {
-    /// Keep the order the API returned (A–Z for most views, by clicks for
-    /// Popular).
+    /// Most-voted first. API-backed views fetch with
+    /// `order=votes&reverse=true` in this mode so the fetched set itself is
+    /// the catalog-wide top voted, not just a re-sort of a name/click-capped
+    /// page; Favorites sorts by the votes stored with each favorite.
     Featured,
     Name,
     Country,
@@ -93,12 +95,14 @@ impl SortMode {
     }
 }
 
-/// Sort a station list in place. `Featured` is a no-op so the API order (or
-/// the already-applied name sort) is preserved. All sorts are stable, so
-/// ties keep the previous order.
+/// Sort a station list in place. All sorts are stable, so ties keep the
+/// previous order (for `Featured`, stations with unknown votes count as 0,
+/// so e.g. legacy favorites without stored votes keep their name order).
 pub fn sort_stations(stations: &mut [Station], mode: SortMode) {
     match mode {
-        SortMode::Featured => {}
+        SortMode::Featured => {
+            stations.sort_by_key(|s| std::cmp::Reverse(s.votes.unwrap_or(0)))
+        }
         SortMode::Name => sort_by_name_asc(stations, station_sort_key),
         SortMode::Country => stations.sort_by_cached_key(|station| {
             let country = station.country.as_deref().unwrap_or("").trim();
@@ -557,6 +561,35 @@ mod tests {
         sort_stations(&mut stations, SortMode::Name);
         let by_name: Vec<&str> = stations.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(by_name, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn sorts_by_votes_descending_for_featured() {
+        let mut stations = vec![
+            Station {
+                name: "low".into(),
+                votes: Some(3),
+                ..Station::default()
+            },
+            Station {
+                name: "unknown".into(),
+                votes: None,
+                ..Station::default()
+            },
+            Station {
+                name: "top".into(),
+                votes: Some(900),
+                ..Station::default()
+            },
+            Station {
+                name: "mid".into(),
+                votes: Some(50),
+                ..Station::default()
+            },
+        ];
+        sort_stations(&mut stations, SortMode::Featured);
+        let featured: Vec<&str> = stations.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(featured, ["top", "mid", "low", "unknown"]);
     }
 
     #[test]

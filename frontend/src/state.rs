@@ -29,6 +29,10 @@ pub const STATION_REFRESH_MS: u32 = 21_600_000; // 6 hours, as before
 /// flaky response from stranding the grid until the user hammers the tabs.
 const LOAD_RETRIES: u8 = 2;
 const RETRY_DELAY_MS: u32 = 2000;
+/// Quiet period before an All-stations search hits the API: the search box
+/// fires per keystroke, and an un-debounced catalog search per character
+/// would hammer the upstream.
+const SEARCH_DEBOUNCE_MS: u32 = 750;
 /// Grid rows mounted at once. The backend can return thousands of stations;
 /// rendering them all mounts thousands of cards, images and reactive scopes,
 /// which blows up tab memory and scroll performance. The grids render at
@@ -540,10 +544,14 @@ impl AppState {
     }
 
     /// Fetched stations filtered by the local search and sorted for display.
+    /// In All stations a non-empty query is searched against the API instead
+    /// (see [`RemoteSearch`]), so the fetched rows already are the matches and
+    /// must not be re-filtered locally.
     pub fn display_stations(&self) -> Vec<Station> {
         let query = self.search_query.get().trim().to_lowercase();
+        let remote = is_remote_all_search(&self.view.get(), &query);
         let mut stations = self.stations.get();
-        if !query.is_empty() {
+        if !query.is_empty() && !remote {
             stations.retain(|station| station_matches_query(station, &query));
         }
         sort_stations(&mut stations, self.sort.get());
@@ -552,6 +560,9 @@ impl AppState {
 
     pub fn visible_station_count(&self) -> usize {
         let query = self.search_query.get().trim().to_lowercase();
+        if is_remote_all_search(&self.view.get(), &query) {
+            return self.stations.with(|stations| stations.len());
+        }
         self.stations.with(|stations| {
             stations
                 .iter()
@@ -582,8 +593,9 @@ impl AppState {
     /// Rows the active grid displays: collections for the entry views
     /// (Countries / Languages / Genres), stations for everything else.
     fn grid_total(&self) -> usize {
+        let view = self.view.get_untracked();
         let collection = matches!(
-            self.view.get_untracked().as_str(),
+            view.as_str(),
             "countries" | "languages" | "tags" | "genres"
         ) && self.filter.get_untracked().is_none();
         if collection {
@@ -595,6 +607,9 @@ impl AppState {
                 .count()
         } else {
             let query = self.search_query.get_untracked().trim().to_lowercase();
+            if is_remote_all_search(&view, &query) {
+                return self.stations.get_untracked().len();
+            }
             self.stations
                 .get_untracked()
                 .iter()
@@ -951,6 +966,7 @@ impl AppState {
         let r#gen = self.view_gen.get_untracked();
         let view = self.view.get_untracked();
         let filter = self.filter.get_untracked();
+        let query = self.search_query.get_untracked();
 
         if view == "search" {
             self.view.set("popular".to_string());
@@ -992,16 +1008,49 @@ impl AppState {
         }
 
         match view.as_str() {
-            "all" => {
-                self.show_station_list(
-                    r#gen,
-                    Some("all"),
-                    "All stations",
-                    true,
-                    api::fetch_all_stations(),
-                )
-                .await
-            }
+            "all" => match parse_remote_search(&query) {
+                // All stations searches the catalog through the API rather
+                // than filtering the fetched (capped) list locally, so a
+                // match outside the fetched page still shows up.
+                RemoteSearch::Empty => {
+                    self.show_station_list(
+                        r#gen,
+                        Some("all"),
+                        "All stations",
+                        true,
+                        api::fetch_all_stations(),
+                    )
+                    .await
+                }
+                RemoteSearch::Name(name) => {
+                    self.show_station_list(
+                        r#gen,
+                        Some("all"),
+                        "All stations",
+                        true,
+                        api::fetch_stations_by_name(&name),
+                    )
+                    .await
+                }
+                RemoteSearch::Tags(tags) if tags.is_empty() => {
+                    // `tag:` with no terms matches nothing (as locally); no
+                    // fetch is needed to learn that.
+                    if self.current_gen(r#gen) && self.view.get_untracked() == "all" {
+                        self.stations.set(Vec::new());
+                        self.view_title.set("All stations".to_string());
+                    }
+                }
+                RemoteSearch::Tags(tags) => {
+                    self.show_station_list(
+                        r#gen,
+                        Some("all"),
+                        "All stations",
+                        true,
+                        api::fetch_stations_by_tags(&tags),
+                    )
+                    .await
+                }
+            },
             "countries" => {
                 self.show_collections(
                     r#gen,
@@ -1110,8 +1159,68 @@ impl AppState {
         if self.view_error.get_untracked().is_some() {
             self.view_error.set(None);
         }
-        self.search_query.set(trimmed);
+        self.search_query.set(trimmed.clone());
+        if self.view.get_untracked() != "all" {
+            return; // Other views keep filtering their fetched list locally.
+        }
+        if trimmed.is_empty() {
+            // Clearing restores the full All stations list right away.
+            self.load_view();
+            return;
+        }
+        // Debounced catalog search: only the timer for the latest keystroke
+        // still sees its query (and generation) current when it fires; a
+        // navigation in between already loaded this query itself.
+        let r#gen = self.view_gen.get_untracked();
+        let this = self.clone();
+        leptos::task::spawn_local(async move {
+            TimeoutFuture::new(SEARCH_DEBOUNCE_MS).await;
+            if this.view_gen.get_untracked() != r#gen
+                || this.view.get_untracked() != "all"
+                || this.search_query.get_untracked() != trimmed
+            {
+                return;
+            }
+            this.load_view();
+        });
     }
+}
+
+/// How a search query is resolved in All stations: the whole catalog via the
+/// API (name search, or one tag fetch per `tag:` term) instead of the fetched
+/// list. `Tags` with no terms (`tag:` alone) deliberately matches nothing,
+/// mirroring the local matcher.
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteSearch {
+    Empty,
+    Name(String),
+    Tags(Vec<String>),
+}
+
+fn parse_remote_search(query: &str) -> RemoteSearch {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return RemoteSearch::Empty;
+    }
+    if trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tag:"))
+    {
+        let tags = trimmed[4..]
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_string)
+            .collect();
+        return RemoteSearch::Tags(tags);
+    }
+    RemoteSearch::Name(trimmed.to_string())
+}
+
+/// True when the All stations list currently holds API search results for the
+/// query (or is about to): local re-filtering must stay off for it.
+fn is_remote_all_search(view: &str, query: &str) -> bool {
+    view == "all" && !query.trim().is_empty()
 }
 
 fn station_matches_query(station: &Station, query: &str) -> bool {
@@ -1138,7 +1247,10 @@ fn collection_matches_query(item: &CollectionItem, query: &str) -> bool {
 
 #[cfg(test)]
 mod search_tests {
-    use super::{collection_matches_query, station_matches_query};
+    use super::{
+        collection_matches_query, is_remote_all_search, parse_remote_search, station_matches_query,
+        RemoteSearch,
+    };
     use crate::models::{CollectionItem, Station};
 
     #[test]
@@ -1163,6 +1275,44 @@ mod search_tests {
         assert!(!station_matches_query(&station, "french"));
         assert!(!station_matches_query(&station, "rock"));
         assert!(station_matches_query(&station, ""));
+    }
+
+    #[test]
+    fn remote_search_parses_name_and_tag_queries() {
+        assert_eq!(parse_remote_search(""), RemoteSearch::Empty);
+        assert_eq!(parse_remote_search("   "), RemoteSearch::Empty);
+        assert_eq!(
+            parse_remote_search("  jazz radio "),
+            RemoteSearch::Name("jazz radio".to_string())
+        );
+        assert_eq!(
+            parse_remote_search("tag:jazz"),
+            RemoteSearch::Tags(vec!["jazz".to_string()])
+        );
+        // Prefix is case-insensitive; terms are trimmed, empties dropped.
+        assert_eq!(
+            parse_remote_search("TAG:Jazz, pop ,"),
+            RemoteSearch::Tags(vec!["Jazz".to_string(), "pop".to_string()])
+        );
+        assert_eq!(parse_remote_search("tag:"), RemoteSearch::Tags(Vec::new()));
+        assert_eq!(
+            parse_remote_search("tag: , ,"),
+            RemoteSearch::Tags(Vec::new())
+        );
+        // Only the exact `tag:` prefix switches to tag mode.
+        assert_eq!(
+            parse_remote_search("tags:jazz"),
+            RemoteSearch::Name("tags:jazz".to_string())
+        );
+    }
+
+    #[test]
+    fn remote_search_only_applies_to_all_stations() {
+        assert!(is_remote_all_search("all", "jazz"));
+        assert!(is_remote_all_search("all", "tag:jazz"));
+        assert!(!is_remote_all_search("all", "  "));
+        assert!(!is_remote_all_search("popular", "jazz"));
+        assert!(!is_remote_all_search("favorites", "tag:jazz"));
     }
 
     #[test]

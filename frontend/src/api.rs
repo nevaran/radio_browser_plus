@@ -9,8 +9,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use web_sys::RequestCredentials;
 
 use crate::models::{
-    AdminStats, AppConfig, Country, FavoritePayload, FavoritesResponse, Language, Station, Tag,
-    User,
+    station_id, AdminStats, AppConfig, Country, FavoritePayload, FavoritesResponse, Language,
+    Station, Tag, User,
 };
 
 fn with_same_origin_credentials(request: RequestBuilder) -> RequestBuilder {
@@ -93,6 +93,12 @@ pub async fn fetch_popular() -> Result<Vec<Station>, String> {
     get_json("/api/popular").await
 }
 
+/// Catalog-wide name search (used by All stations, where the search box must
+/// reach stations beyond the fetched list).
+pub async fn fetch_stations_by_name(name: &str) -> Result<Vec<Station>, String> {
+    get_json(&format!("/api/search?q={}", encode(name))).await
+}
+
 pub async fn fetch_stations_by_country(country: &str) -> Result<Vec<Station>, String> {
     get_json(&format!("/api/stations?country={}", encode(country))).await
 }
@@ -107,6 +113,46 @@ pub async fn fetch_stations_by_tag(tag: &str) -> Result<Vec<Station>, String> {
         encode(&tag.to_lowercase())
     ))
     .await
+}
+
+/// Stations matching any of `tags` (the `tag:` search syntax is any-of),
+/// fetched per tag and deduped by station id. A failed tag fetch only fails
+/// the whole search when no tag succeeded; auth rejections always propagate
+/// so the UI locks instead of showing partial results.
+pub async fn fetch_stations_by_tags(tags: &[String]) -> Result<Vec<Station>, String> {
+    let mut merged = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut first_error: Option<String> = None;
+    let mut succeeded = false;
+    for tag in tags {
+        match fetch_stations_by_tag(tag).await {
+            Ok(stations) => {
+                succeeded = true;
+                for station in stations {
+                    let key = station_id(&station).unwrap_or_else(|| {
+                        format!(
+                            "{}|{}",
+                            station.name,
+                            station.url_resolved.as_deref().unwrap_or_default()
+                        )
+                    });
+                    if seen.insert(key) {
+                        merged.push(station);
+                    }
+                }
+            }
+            Err(e) if e == "unauthorized" => return Err(e),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if !succeeded {
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+    }
+    Ok(merged)
 }
 
 pub async fn fetch_station_by_id(id: &str) -> Result<Station, String> {

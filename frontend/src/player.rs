@@ -2,15 +2,21 @@
 //!
 //! One intentional fix over the original: the old `attemptRetry` cleared
 //! `isPlaying` *before* checking it, so its retry chain could never run. Here
-//! a dedicated `wants_playing` flag tracks playback intent, so the configured
-//! 5 × 3s retry chain actually works.
+//! a dedicated `wants_playing` flag tracks playback intent, so the retry
+//! chain actually works.
 //!
-//! Two additions for network outages (e.g. wifi-to-mobile handover):
+//! Additions for network outages (e.g. wifi-to-mobile handover):
+//! - failures are retried with capped exponential backoff until the user
+//!   pauses or switches station — never a fixed retry count, so an outage
+//!   longer than one retry window still recovers when connectivity returns;
 //! - a stall watchdog reconnects on *silent* starvation (dead socket, no
-//!   error event — just `waiting`/`stalled` with no data flow) and re-arms,
-//!   so recovery keeps going until the user pauses;
-//! - `reconnect()` re-establishes the current source immediately, wired to
-//!   the OS `online` event in `app.rs`.
+//!   error event — just `waiting`/`stalled` with no data flow);
+//! - the direct/proxy source only swaps after repeated failures on the
+//!   current source, and swaps back if the other source fails too: a
+//!   handover kills every route at once, so one failure says nothing about
+//!   which source is at fault and must not latch onto the server proxy;
+//! - `reconnect()` reloads immediately on a fresh connection, wired to the
+//!   OS `online` event in `app.rs`.
 //!
 //! Station switches are gapless: the previous stream keeps playing until the
 //! new one fires its first `playing` event, and `is_playing` stays true
@@ -31,11 +37,27 @@ use crate::utils::station_proxy_stream_url;
 
 const VOLUME_KEY: &str = "radio-browser-plus-volume";
 const MUTED_KEY: &str = "radio-browser-plus-muted";
-const MAX_RETRIES: u32 = 5;
-const RETRY_DELAY_MS: u32 = 3000;
+/// First reconnect delay after a failure; each further consecutive failure
+/// doubles it, capped — a handover takes seconds to settle, an outage of
+/// unknown length must not hammer the station (or the proxy) either.
+const RETRY_BASE_DELAY_MS: u32 = 3_000;
+const RETRY_MAX_DELAY_MS: u32 = 30_000;
+/// Consecutive failures on one source tolerated before trying the other
+/// (2 = the failed attempt plus one retry on the same source).
+const SOURCE_FAILURE_LIMIT: u32 = 2;
 /// Starvation window: no data flow for this long while playback is wanted
 /// forces a fresh connection (see `arm_stall_watchdog`).
 const STALL_WINDOW_MS: u32 = 12_000;
+
+/// Backoff for the `failures`-th consecutive failure (1-based): 3s, 6s, 12s,
+/// 24s, then capped at `RETRY_MAX_DELAY_MS`.
+fn retry_delay_ms(failures: u32) -> u32 {
+    let shift = failures.saturating_sub(1).min(4);
+    RETRY_BASE_DELAY_MS
+        .checked_shl(shift)
+        .unwrap_or(RETRY_MAX_DELAY_MS)
+        .min(RETRY_MAX_DELAY_MS)
+}
 
 #[derive(Clone)]
 pub struct Player {
@@ -51,8 +73,18 @@ pub struct Player {
     /// outside the brief switch window; every path that can observe it
     /// (`play`, `pause`, first `play`/`error` of the new element) drains it.
     previous: Arc<Mutex<Option<HtmlAudioElement>>>,
+    /// Consecutive failures since data last flowed (drives the backoff).
     retry_attempt: Arc<Mutex<u32>>,
+    /// Consecutive failures on the current source (direct or proxy).
+    source_failures: Arc<Mutex<u32>>,
+    /// A delayed reconnect is already scheduled. One failure routinely
+    /// arrives as several signals (error event, rejected `play()` promise,
+    /// stall watchdog); only the first may count and schedule.
+    retry_pending: Arc<Mutex<bool>>,
     retry_gen: Arc<Mutex<u64>>,
+    /// Token of the latest load attempt; `play()` completions carrying an
+    /// older token belong to a superseded attempt and are ignored.
+    load_gen: Arc<Mutex<u64>>,
     /// Bumped on any sign of live data flow (`playing`/`progress`/`canplay`
     /// / successful `play()`); the stall watchdog compares against it.
     flow_tick: Arc<Mutex<u64>>,
@@ -80,7 +112,10 @@ impl Player {
             audio: Arc::new(Mutex::new(None)),
             previous: Arc::new(Mutex::new(None)),
             retry_attempt: Arc::new(Mutex::new(0)),
+            source_failures: Arc::new(Mutex::new(0)),
+            retry_pending: Arc::new(Mutex::new(false)),
             retry_gen: Arc::new(Mutex::new(0)),
+            load_gen: Arc::new(Mutex::new(0)),
             flow_tick: Arc::new(Mutex::new(0)),
             stall_gen: Arc::new(Mutex::new(0)),
             failover_active: Arc::new(Mutex::new(false)),
@@ -91,10 +126,35 @@ impl Player {
     fn cancel_retry(&self) {
         *self.retry_gen.lock().unwrap() += 1;
         *self.retry_attempt.lock().unwrap() = 0;
+        *self.source_failures.lock().unwrap() = 0;
+        *self.retry_pending.lock().unwrap() = false;
+        // Invalidate any in-flight `play()` completion from before the cancel.
+        *self.load_gen.lock().unwrap() += 1;
     }
 
     fn note_flow(&self) {
         *self.flow_tick.lock().unwrap() += 1;
+    }
+
+    /// Sound is actually flowing (`playing` event, progress, or a resolved
+    /// reload): the failure episode is over, so backoff and source
+    /// accounting start from zero for the next one. Deliberately not tied
+    /// to `canplay` alone — headers arriving before a drop must not reset
+    /// the escalation to the other source.
+    fn reset_failure_counts(&self) {
+        *self.retry_attempt.lock().unwrap() = 0;
+        *self.source_failures.lock().unwrap() = 0;
+    }
+
+    /// Begin a new load attempt and return its token.
+    fn next_load_gen(&self) -> u64 {
+        let mut token = self.load_gen.lock().unwrap();
+        *token += 1;
+        *token
+    }
+
+    fn is_current_load(&self, token: u64) -> bool {
+        *self.load_gen.lock().unwrap() == token
     }
 
     /// Whether `element` is still the adopted audio element. A failure from a
@@ -116,8 +176,8 @@ impl Player {
         *self.failover_active.lock().unwrap() = false;
     }
 
-    /// Direct origin URL first; once it failed, the same-origin server proxy
-    /// (always reachable through the app) takes over.
+    /// The source currently in effect: the direct origin, or the same-origin
+    /// server proxy while `failover_active` (see `toggle_stream_source`).
     fn stream_url_for(&self, station: &Station) -> Option<String> {
         if self.using_failover() {
             station_proxy_stream_url(station).or_else(|| station_stream_url(station))
@@ -126,24 +186,29 @@ impl Player {
         }
     }
 
-    /// Switch the current station onto the server proxy. Returns true only for
-    /// the first switch, so the caller reloads immediately instead of retrying
-    /// the origin the browser/network is evidently unable to reach.
-    fn activate_failover(&self) -> bool {
-        if self.using_failover() {
-            return false;
-        }
+    /// Swap the current source (direct <-> server proxy) for the next attempt.
+    /// Called only after repeated failures on the current source, so a
+    /// transient outage retries the same source first; if the other source
+    /// fails just as often, the following swap comes back here. No-op when
+    /// the target source has no URL for this station.
+    fn toggle_stream_source(&self) {
         let Some(station) = self.current.get_untracked() else {
-            return false;
+            return;
         };
-        let Some(id) = station_id(&station) else {
-            return false;
-        };
-        *self.failover_active.lock().unwrap() = true;
-        self.failover.update(|set| {
-            set.insert(id);
-        });
-        true
+        if self.using_failover() {
+            if station_stream_url(&station).is_some() {
+                *self.failover_active.lock().unwrap() = false;
+            }
+            return;
+        }
+        if station_proxy_stream_url(&station).is_some() {
+            *self.failover_active.lock().unwrap() = true;
+            if let Some(id) = station_id(&station) {
+                self.failover.update(|set| {
+                    set.insert(id);
+                });
+            }
+        }
     }
 
     /// Watch for a silent stall (no data flow, no error event — the classic
@@ -181,10 +246,23 @@ impl Player {
     /// Used when the OS reports connectivity back; no-op when idle.
     pub fn reconnect(&self) {
         if self.wants_playing.get_untracked() && self.current.get_untracked().is_some() {
+            // The OS also reports `online` for network changes the stream
+            // survived: leave a sounding stream alone (a silent stall that
+            // has not surfaced as buffering yet is the watchdog's job).
+            if self.is_playing.get_untracked()
+                && !self.loading.get_untracked()
+                && !*self.retry_pending.lock().unwrap()
+            {
+                return;
+            }
+            // Connectivity returned: drop any pending backoff and reload the
+            // current source on a fresh connection right away (the old socket
+            // died with the old network). If this attempt still fails, the
+            // retry loop re-decides from a clean slate; if it fires too
+            // early, backoff absorbs that instead of giving up.
             self.cancel_retry();
-            // Connectivity returned: keep the current source mode and try
-            // again, without forcing a proxy switch that only failures earn.
-            self.schedule_retry_after_delay();
+            self.arm_stall_watchdog();
+            self.reload_current();
         }
     }
 
@@ -287,14 +365,16 @@ impl Player {
 
         let this = self.clone();
         let element = audio.clone();
+        let r#gen = self.next_load_gen();
         leptos::task::spawn_local(async move {
             let failed = match audio.play() {
                 Ok(promise) => JsFuture::from(promise).await.is_err(),
                 Err(_) => true,
             };
-            if failed {
+            // A superseded attempt (pause / reconnect / newer load) must not
+            // tear down or retry the attempt that replaced it.
+            if failed && this.is_current_load(r#gen) {
                 this.teardown_previous();
-                this.is_playing.set(false);
                 if this.is_adopted(&element) {
                     this.schedule_retry();
                 }
@@ -315,14 +395,20 @@ impl Player {
             }
             this.loading.set(false);
             this.note_flow();
+            this.reset_failure_counts();
         }) as Box<dyn Fn()>);
         audio.set_onplay(Some(on_play.as_ref().unchecked_ref()));
         on_play.forget();
 
         let this = self.clone();
         let on_pause = Closure::wrap(Box::new(move || {
-            this.is_playing.set(false);
-            this.loading.set(false);
+            // A pause the player itself caused (src swap during reconnect)
+            // must not flip the UI while playback is still wanted; a user
+            // pause clears `wants_playing` first, so it still lands here.
+            if !this.wants_playing.get_untracked() {
+                this.is_playing.set(false);
+                this.loading.set(false);
+            }
         }) as Box<dyn Fn()>);
         audio.set_onpause(Some(on_pause.as_ref().unchecked_ref()));
         on_pause.forget();
@@ -357,6 +443,7 @@ impl Player {
         let this = self.clone();
         let on_progress = Closure::wrap(Box::new(move || {
             this.note_flow();
+            this.reset_failure_counts();
         }) as Box<dyn Fn()>);
         audio.set_onprogress(Some(on_progress.as_ref().unchecked_ref()));
         on_progress.forget();
@@ -371,48 +458,77 @@ impl Player {
         on_stalled.forget();
 
         let this = self.clone();
+        let failed_element = audio.clone();
         let on_error = Closure::wrap(Box::new(move || {
+            // A superseded element's late error must not abort the handoff
+            // or retry state of the element that replaced it.
+            if !this.is_adopted(&failed_element) {
+                return;
+            }
             // Abort a pending handoff: the parked element must not keep
             // sounding behind a failed switch, and the retry path below takes
             // over the adopted element.
             this.teardown_previous();
-            this.is_playing.set(false);
             this.schedule_retry();
         }) as Box<dyn Fn()>);
         audio.set_onerror(Some(on_error.as_ref().unchecked_ref()));
         on_error.forget();
     }
 
+    /// Schedule the next reconnect attempt after a failure. Retries continue
+    /// with capped backoff until paused or switched away — an outage can
+    /// outlast any fixed retry window (wifi-to-mobile handover takes its
+    /// time), and connectivity returning is exactly when `reconnect()` or
+    /// the next scheduled attempt lands. The source swaps only after
+    /// `SOURCE_FAILURE_LIMIT` failures on it (see `toggle_stream_source`).
     fn schedule_retry(&self) {
         if !self.wants_playing.get_untracked() {
+            self.is_playing.set(false);
             self.loading.set(false);
             return;
         }
-        // A direct-source failure means the browser's own route to the
-        // station is unusable (ISP block, region lock, dead origin): switch to
-        // the server proxy right away instead of burning another retry on it.
-        if self.activate_failover() {
-            *self.retry_attempt.lock().unwrap() = 0;
-            self.reload_current();
+        // Single-flight per episode: an error event, a rejected play()
+        // promise and the stall watchdog report the same failure severally.
+        // Counting each would burn the backoff sequence (and swap sources)
+        // on signals from one dead connection.
+        if *self.retry_pending.lock().unwrap() {
             return;
         }
-        self.schedule_retry_after_delay();
-    }
-
-    fn schedule_retry_after_delay(&self) {
-        if *self.retry_attempt.lock().unwrap() >= MAX_RETRIES {
-            *self.retry_attempt.lock().unwrap() = 0;
-            self.loading.set(false);
-            return;
-        }
-        *self.retry_attempt.lock().unwrap() += 1;
+        *self.retry_pending.lock().unwrap() = true;
+        // Playback is still wanted, so the transport stays in its "playing"
+        // (stop) state with the spinner showing, instead of offering a
+        // resume that fights the pending reconnect.
+        self.is_playing.set(true);
         self.loading.set(true);
+
+        let failures = {
+            let mut failures = self.retry_attempt.lock().unwrap();
+            *failures = failures.saturating_add(1);
+            *failures
+        };
+        let swap = {
+            let mut source_failures = self.source_failures.lock().unwrap();
+            *source_failures = source_failures.saturating_add(1);
+            let swap = *source_failures >= SOURCE_FAILURE_LIMIT;
+            if swap {
+                *source_failures = 0;
+            }
+            swap
+        };
+        if swap {
+            self.toggle_stream_source();
+        }
+
         *self.retry_gen.lock().unwrap() += 1;
         let r#gen = *self.retry_gen.lock().unwrap();
         let this = self.clone();
         leptos::task::spawn_local(async move {
-            TimeoutFuture::new(RETRY_DELAY_MS).await;
-            if *this.retry_gen.lock().unwrap() != r#gen || !this.wants_playing.get_untracked() {
+            TimeoutFuture::new(retry_delay_ms(failures)).await;
+            if *this.retry_gen.lock().unwrap() != r#gen {
+                return;
+            }
+            *this.retry_pending.lock().unwrap() = false;
+            if !this.wants_playing.get_untracked() {
                 return;
             }
             this.reload_current();
@@ -435,23 +551,30 @@ impl Player {
             return;
         };
         self.loading.set(true);
+        // The attempt may hang without any event (proxy waiting on upstream
+        // headers, dead socket after a handover): the watchdog is the only
+        // thing that notices, so every attempt arms it.
+        self.arm_stall_watchdog();
         audio.set_src(&stream);
         let this = self.clone();
         let element = audio.clone();
+        let r#gen = self.next_load_gen();
         leptos::task::spawn_local(async move {
             let failed = match audio.play() {
                 Ok(promise) => JsFuture::from(promise).await.is_err(),
                 Err(_) => true,
             };
+            if !this.is_current_load(r#gen) {
+                return;
+            }
             if failed {
-                this.is_playing.set(false);
                 if this.is_adopted(&element) {
                     this.schedule_retry();
                 }
-            } else {
+            } else if this.wants_playing.get_untracked() {
                 this.is_playing.set(true);
                 this.note_flow();
-                *this.retry_attempt.lock().unwrap() = 0;
+                this.reset_failure_counts();
             }
         });
     }
@@ -480,20 +603,26 @@ impl Player {
         self.cancel_retry();
         // The element may be mid-starve: arm the watchdog (exits fast on flow).
         self.arm_stall_watchdog();
+        self.is_playing.set(true);
+        self.loading.set(true);
         let this = self.clone();
         let element = audio.clone();
+        let r#gen = self.next_load_gen();
         leptos::task::spawn_local(async move {
             let failed = match audio.play() {
                 Ok(promise) => JsFuture::from(promise).await.is_err(),
                 Err(_) => true,
             };
+            if !this.is_current_load(r#gen) {
+                return;
+            }
             if failed {
-                this.is_playing.set(false);
                 if this.is_adopted(&element) {
                     this.schedule_retry();
                 }
-            } else {
+            } else if this.wants_playing.get_untracked() {
                 this.is_playing.set(true);
+                this.loading.set(false);
             }
         });
     }
